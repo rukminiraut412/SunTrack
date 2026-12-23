@@ -1,7 +1,10 @@
+import base64
 from functools import lru_cache
 from pathlib import Path
 from typing import List
+from urllib.parse import urlsplit, urlunsplit
 
+from cryptography.fernet import Fernet
 from dotenv import load_dotenv
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -11,6 +14,54 @@ ENV_FILE = BACKEND_ROOT / ".env"
 
 if ENV_FILE.exists():
     load_dotenv(dotenv_path=ENV_FILE)
+
+_INSECURE_SECRET_PLACEHOLDERS = {
+    "",
+    "replace_with_secure_random_secret_key",
+    "replace_with_secure_key",
+    "change_me",
+    "secret",
+    "jwt-secret",
+    "dev-secret",
+    "test-secret",
+}
+
+
+def normalize_database_url(raw_url: str) -> str:
+    """Normalize PostgreSQL URLs (including Neon postgres:// / postgresql://) to psycopg3.
+
+    Preserves URL-encoded credentials and query parameters (e.g., sslmode=require)
+    without decoding/re-encoding password characters or logging sensitive strings.
+    """
+    cleaned = (raw_url or "").strip()
+    if not cleaned:
+        return ""
+
+    parts = urlsplit(cleaned)
+    scheme = (parts.scheme or "").lower()
+    if scheme in {"postgres", "postgresql", "postgresql+psycopg2"}:
+        return urlunsplit(("postgresql+psycopg", parts.netloc, parts.path, parts.query, parts.fragment))
+    return cleaned
+
+
+def is_valid_encryption_key(raw_key: str) -> bool:
+    """Validate RAZORPAY_ENCRYPTION_KEY against actual Fernet key requirements."""
+    cleaned = (raw_key or "").strip()
+    if not cleaned or cleaned.lower() in _INSECURE_SECRET_PLACEHOLDERS:
+        return False
+    if any(ch.isspace() for ch in cleaned):
+        return False
+    if "+" in cleaned or "/" in cleaned:
+        return False
+    try:
+        key_bytes = cleaned.encode("ascii")
+        decoded = base64.urlsafe_b64decode(key_bytes)
+        if len(decoded) != 32:
+            return False
+        Fernet(key_bytes)
+        return True
+    except Exception:
+        return False
 
 
 class Settings(BaseSettings):
@@ -26,7 +77,7 @@ class Settings(BaseSettings):
     db_pool_size: int = Field(default=5, ge=1, le=50)
     db_max_overflow: int = Field(default=10, ge=0, le=100)
     db_pool_timeout: int = Field(default=10, ge=1, le=120)
-    db_pool_recycle: int = Field(default=1800, ge=60)
+    db_pool_recycle: int = Field(default=300, ge=60)
     db_connect_timeout: int = Field(default=5, ge=1, le=60)
 
     # JWT Security
@@ -102,13 +153,72 @@ class Settings(BaseSettings):
         return headers or ["Authorization", "Content-Type", "Accept", "Origin"]
 
     @property
+    def normalized_database_url(self) -> str:
+        return normalize_database_url(self.database_url)
+
+    @property
     def is_database_configured(self) -> bool:
-        url = self.database_url.strip()
+        url = self.normalized_database_url
         return (
             bool(url)
             and "CHANGE_ME" not in url
             and "placeholder" not in url.lower()
         )
+
+    @property
+    def is_production(self) -> bool:
+        return self.environment.strip().lower() == "production"
+
+    def validate_production_config(self) -> List[str]:
+        """Validate required secrets/services when ENVIRONMENT=production without exposing values.
+
+        Returns non-fatal deployment warning codes (e.g. localhost CORS origins).
+        Raises RuntimeError with safe variable names if critical settings are missing/insecure.
+        """
+        if not self.is_production:
+            return []
+
+        errors: List[str] = []
+        warnings: List[str] = []
+
+        if not self.is_database_configured:
+            errors.append("DATABASE_URL is missing or contains placeholder text.")
+        elif not self.normalized_database_url.startswith("postgresql+psycopg://"):
+            errors.append("DATABASE_URL must be a valid PostgreSQL connection string.")
+
+        jwt_secret = self.jwt_secret_key.strip()
+        if jwt_secret.lower() in _INSECURE_SECRET_PLACEHOLDERS or len(jwt_secret) < 32:
+            errors.append(
+                "JWT_SECRET_KEY must be set to a strong random secret (at least 32 characters)."
+            )
+
+        if not is_valid_encryption_key(self.razorpay_encryption_key):
+            errors.append(
+                "RAZORPAY_ENCRYPTION_KEY must be a valid Fernet key (32 url-safe base64-encoded bytes)."
+            )
+
+        if not self.is_cloudinary_configured:
+            errors.append(
+                "CLOUDINARY_CLOUD_NAME, CLOUDINARY_API_KEY, and CLOUDINARY_API_SECRET are required in production."
+            )
+
+        if any(
+            origin.startswith(("http://localhost", "http://127.0.0.1"))
+            for origin in self.cors_origin_list
+        ):
+            warnings.append("CORS_ORIGINS still includes localhost/127.0.0.1 in production.")
+
+        if not self.trust_proxy_headers:
+            warnings.append(
+                "TRUST_PROXY_HEADERS is false; enable it behind Render/reverse proxies for per-client rate limiting."
+            )
+
+        if errors:
+            raise RuntimeError(
+                "Invalid SunTrack production configuration: " + " ".join(errors)
+            )
+
+        return warnings
 
     @property
     def is_cloudinary_configured(self) -> bool:

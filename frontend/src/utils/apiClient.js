@@ -1,6 +1,7 @@
 const RAW_BASE_URL = import.meta.env.VITE_API_BASE_URL || '';
 const API_BASE_URL = RAW_BASE_URL.replace(/\/+$/, '');
-const DEFAULT_TIMEOUT_MS = 10000;
+const DEFAULT_TIMEOUT_MS = 45000;
+const UPLOAD_TIMEOUT_MS = 60000;
 
 export class ApiError extends Error {
   constructor(message, { status = 0, code = 'API_ERROR', details = null } = {}) {
@@ -112,9 +113,12 @@ export async function apiRequest(
       throw err;
     }
     if (err && err.name === 'AbortError') {
-      throw new ApiError('Request timed out. Please check your connection and try again.', {
-        code: 'TIMEOUT',
-      });
+      throw new ApiError(
+        'Request timed out. The backend server may be waking up from sleep — please wait a moment and try again.',
+        {
+          code: 'TIMEOUT',
+        }
+      );
     }
     throw new ApiError(
       'Unable to reach the SunTrack backend server. Please verify the API is running.',
@@ -572,7 +576,7 @@ export const publicApi = {
     return apiRequest('/api/public/enquiries', {
       method: 'POST',
       body: formData,
-      timeoutMs: 25000,
+      timeoutMs: UPLOAD_TIMEOUT_MS,
     });
   },
 };
@@ -1024,7 +1028,7 @@ export const companySettingsApi = {
       method: 'POST',
       body: formData,
       token,
-      timeoutMs: 25000,
+      timeoutMs: UPLOAD_TIMEOUT_MS,
     });
   },
   getPaymentSettings(token) {
@@ -1153,7 +1157,7 @@ export const companyProjectApi = {
         method: 'POST',
         body: formData,
         token,
-        timeoutMs: 25000,
+        timeoutMs: UPLOAD_TIMEOUT_MS,
       }
     );
   },
@@ -1280,7 +1284,7 @@ export const customerPortalApi = {
         method: 'POST',
         body: formData,
         token,
-        timeoutMs: 25000,
+        timeoutMs: UPLOAD_TIMEOUT_MS,
       }
     );
   },

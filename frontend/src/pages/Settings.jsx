@@ -45,6 +45,10 @@ function SettingsForms({
     live_key_id: initialRazorpaySettings?.live_key_id || '',
     live_key_secret: '',
     live_webhook_secret: '',
+    clear_test_key_secret: false,
+    clear_test_webhook_secret: false,
+    clear_live_key_secret: false,
+    clear_live_webhook_secret: false,
   });
   const [razorpayError, setRazorpayError] = useState('');
   const [savingRazorpay, setSavingRazorpay] = useState(false);
@@ -193,16 +197,24 @@ function SettingsForms({
         test_key_id: razorpayForm.test_key_id.trim() || undefined,
         live_key_id: razorpayForm.live_key_id.trim() || undefined,
       };
-      if (razorpayForm.test_key_secret.trim()) {
+      if (razorpayForm.clear_test_key_secret) {
+        payload.test_key_secret = '';
+      } else if (razorpayForm.test_key_secret.trim()) {
         payload.test_key_secret = razorpayForm.test_key_secret.trim();
       }
-      if (razorpayForm.test_webhook_secret.trim()) {
+      if (razorpayForm.clear_test_webhook_secret) {
+        payload.test_webhook_secret = '';
+      } else if (razorpayForm.test_webhook_secret.trim()) {
         payload.test_webhook_secret = razorpayForm.test_webhook_secret.trim();
       }
-      if (razorpayForm.live_key_secret.trim()) {
+      if (razorpayForm.clear_live_key_secret) {
+        payload.live_key_secret = '';
+      } else if (razorpayForm.live_key_secret.trim()) {
         payload.live_key_secret = razorpayForm.live_key_secret.trim();
       }
-      if (razorpayForm.live_webhook_secret.trim()) {
+      if (razorpayForm.clear_live_webhook_secret) {
+        payload.live_webhook_secret = '';
+      } else if (razorpayForm.live_webhook_secret.trim()) {
         payload.live_webhook_secret = razorpayForm.live_webhook_secret.trim();
       }
       const updated = await companySettingsApi.updateRazorpaySettings(
@@ -220,6 +232,10 @@ function SettingsForms({
         test_webhook_secret: '',
         live_key_secret: '',
         live_webhook_secret: '',
+        clear_test_key_secret: false,
+        clear_test_webhook_secret: false,
+        clear_live_key_secret: false,
+        clear_live_webhook_secret: false,
       }));
       addToast('Razorpay gateway settings saved');
     } catch (err) {
@@ -623,23 +639,78 @@ function SettingsForms({
                 }
                 placeholder="rzp_test_..."
               />
-              <FormInput
-                label={
-                  razorpayStatus?.has_test_key_secret
-                    ? 'Test Key Secret (Saved — leave blank to keep)'
-                    : 'Test Key Secret'
-                }
-                name="test_key_secret"
-                type="password"
-                value={razorpayForm.test_key_secret}
-                onChange={(e) =>
-                  setRazorpayForm((p) => ({
-                    ...p,
-                    test_key_secret: e.target.value,
-                  }))
-                }
-                placeholder="Enter Razorpay test key secret"
-              />
+              <div>
+                <FormInput
+                  label={
+                    razorpayStatus?.has_test_key_secret
+                      ? 'Test Key Secret (Saved — leave blank to keep)'
+                      : 'Test Key Secret'
+                  }
+                  name="test_key_secret"
+                  type="password"
+                  value={razorpayForm.test_key_secret}
+                  onChange={(e) =>
+                    setRazorpayForm((p) => ({
+                      ...p,
+                      test_key_secret: e.target.value,
+                      clear_test_key_secret: false,
+                    }))
+                  }
+                  placeholder="Enter Razorpay test key secret"
+                />
+                {razorpayStatus?.has_test_key_secret && (
+                  <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12, marginTop: 4, color: 'var(--secondary-text)', cursor: 'pointer' }}>
+                    <input
+                      type="checkbox"
+                      checked={razorpayForm.clear_test_key_secret}
+                      onChange={(e) =>
+                        setRazorpayForm((p) => ({
+                          ...p,
+                          clear_test_key_secret: e.target.checked,
+                          test_key_secret: e.target.checked ? '' : p.test_key_secret,
+                        }))
+                      }
+                    />
+                    <span>Clear saved test key secret</span>
+                  </label>
+                )}
+              </div>
+              <div>
+                <FormInput
+                  label={
+                    razorpayStatus?.has_test_webhook_secret
+                      ? 'Test Webhook Secret (Saved — leave blank to keep)'
+                      : 'Test Webhook Secret'
+                  }
+                  name="test_webhook_secret"
+                  type="password"
+                  value={razorpayForm.test_webhook_secret}
+                  onChange={(e) =>
+                    setRazorpayForm((p) => ({
+                      ...p,
+                      test_webhook_secret: e.target.value,
+                      clear_test_webhook_secret: false,
+                    }))
+                  }
+                  placeholder="Enter Razorpay test webhook secret"
+                />
+                {razorpayStatus?.has_test_webhook_secret && (
+                  <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12, marginTop: 4, color: 'var(--secondary-text)', cursor: 'pointer' }}>
+                    <input
+                      type="checkbox"
+                      checked={razorpayForm.clear_test_webhook_secret}
+                      onChange={(e) =>
+                        setRazorpayForm((p) => ({
+                          ...p,
+                          clear_test_webhook_secret: e.target.checked,
+                          test_webhook_secret: e.target.checked ? '' : p.test_webhook_secret,
+                        }))
+                      }
+                    />
+                    <span>Clear saved test webhook secret</span>
+                  </label>
+                )}
+              </div>
               <FormInput
                 label="Live Key ID (Optional)"
                 name="live_key_id"
@@ -649,23 +720,78 @@ function SettingsForms({
                 }
                 placeholder="rzp_live_..."
               />
-              <FormInput
-                label={
-                  razorpayStatus?.has_live_key_secret
-                    ? 'Live Key Secret (Saved — leave blank to keep)'
-                    : 'Live Key Secret (Optional)'
-                }
-                name="live_key_secret"
-                type="password"
-                value={razorpayForm.live_key_secret}
-                onChange={(e) =>
-                  setRazorpayForm((p) => ({
-                    ...p,
-                    live_key_secret: e.target.value,
-                  }))
-                }
-                placeholder="Enter Razorpay live key secret"
-              />
+              <div>
+                <FormInput
+                  label={
+                    razorpayStatus?.has_live_key_secret
+                      ? 'Live Key Secret (Saved — leave blank to keep)'
+                      : 'Live Key Secret (Optional)'
+                  }
+                  name="live_key_secret"
+                  type="password"
+                  value={razorpayForm.live_key_secret}
+                  onChange={(e) =>
+                    setRazorpayForm((p) => ({
+                      ...p,
+                      live_key_secret: e.target.value,
+                      clear_live_key_secret: false,
+                    }))
+                  }
+                  placeholder="Enter Razorpay live key secret"
+                />
+                {razorpayStatus?.has_live_key_secret && (
+                  <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12, marginTop: 4, color: 'var(--secondary-text)', cursor: 'pointer' }}>
+                    <input
+                      type="checkbox"
+                      checked={razorpayForm.clear_live_key_secret}
+                      onChange={(e) =>
+                        setRazorpayForm((p) => ({
+                          ...p,
+                          clear_live_key_secret: e.target.checked,
+                          live_key_secret: e.target.checked ? '' : p.live_key_secret,
+                        }))
+                      }
+                    />
+                    <span>Clear saved live key secret</span>
+                  </label>
+                )}
+              </div>
+              <div>
+                <FormInput
+                  label={
+                    razorpayStatus?.has_live_webhook_secret
+                      ? 'Live Webhook Secret (Saved — leave blank to keep)'
+                      : 'Live Webhook Secret (Optional)'
+                  }
+                  name="live_webhook_secret"
+                  type="password"
+                  value={razorpayForm.live_webhook_secret}
+                  onChange={(e) =>
+                    setRazorpayForm((p) => ({
+                      ...p,
+                      live_webhook_secret: e.target.value,
+                      clear_live_webhook_secret: false,
+                    }))
+                  }
+                  placeholder="Enter Razorpay live webhook secret"
+                />
+                {razorpayStatus?.has_live_webhook_secret && (
+                  <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12, marginTop: 4, color: 'var(--secondary-text)', cursor: 'pointer' }}>
+                    <input
+                      type="checkbox"
+                      checked={razorpayForm.clear_live_webhook_secret}
+                      onChange={(e) =>
+                        setRazorpayForm((p) => ({
+                          ...p,
+                          clear_live_webhook_secret: e.target.checked,
+                          live_webhook_secret: e.target.checked ? '' : p.live_webhook_secret,
+                        }))
+                      }
+                    />
+                    <span>Clear saved live webhook secret</span>
+                  </label>
+                )}
+              </div>
             </div>
 
             {razorpayError && (

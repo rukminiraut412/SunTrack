@@ -151,8 +151,9 @@ SunTrack/
 │   ├── app/
 │   │   ├── main.py                 # FastAPI app factory, CORS, lifespan, 15 routers
 │   │   ├── core/
-│   │   │   ├── config.py           # Pydantic BaseSettings loader
+│   │   │   ├── config.py           # Pydantic BaseSettings + Neon URL normalization & startup validation
 │   │   │   ├── crypto.py           # Fernet encryption for company Razorpay secrets
+│   │   │   ├── logging_config.py   # Structured stdout logger (secret-safe)
 │   │   │   ├── rate_limit.py       # Sliding-window HTTP 429 rate limiter
 │   │   │   └── security.py         # bcrypt hashing & JWT creation/guards
 │   │   ├── database/
@@ -164,7 +165,7 @@ SunTrack/
 │   │   │                           # customer_portal, uploads, webhooks, health
 │   │   ├── schemas/                # Pydantic request/response contracts
 │   │   └── services/               # Transactional business logic, storage & gateway adapters
-│   ├── tests/                      # 19 pytest suites
+│   ├── tests/                      # 20 pytest suites
 │   └── uploads/                    # Local non-production fallback directory
 └── frontend/
     ├── .env.example
@@ -172,6 +173,7 @@ SunTrack/
     ├── .oxlintrc.json
     ├── index.html
     ├── package.json
+    ├── vercel.json                 # SPA fallback rewrites preserving static assets
     ├── vite.config.js
     └── src/
         ├── App.jsx                 # Route definitions & ProtectedRoute / CustomerProtectedRoute
@@ -261,11 +263,11 @@ Reference of all variables defined in `backend/.env.example`:
 | `APP_VERSION` | API semantic version | `0.1.0` |
 | `ENVIRONMENT` | Runtime environment (`development` or `production`) | Enforces stricter production rules (such as Cloudinary requirement) |
 | `DEBUG` | FastAPI debug flag | `false` |
-| `DATABASE_URL` | PostgreSQL SQLAlchemy psycopg3 URL | `postgresql+psycopg://<user>:<password>@localhost:5432/suntrack_db` |
+| `DATABASE_URL` | PostgreSQL SQLAlchemy URL (`postgres://`, `postgresql://`, or `postgresql+psycopg://` normalized automatically) | `postgresql+psycopg://<user>:<password>@localhost:5432/suntrack_db` |
 | `DB_POOL_SIZE` | SQLAlchemy connection pool size | `5` |
 | `DB_MAX_OVERFLOW` | Max overflow connections above pool size | `10` |
 | `DB_POOL_TIMEOUT` | Seconds to wait for a pooled connection | `10` |
-| `DB_POOL_RECYCLE` | Connection recycle interval in seconds | `1800` |
+| `DB_POOL_RECYCLE` | Connection recycle interval in seconds | `300` |
 | `DB_CONNECT_TIMEOUT` | PostgreSQL TCP connect timeout in seconds | `5` |
 | `JWT_SECRET_KEY` | Signing secret for company/customer JWTs | Strong random secret |
 | `JWT_ALGORITHM` | JWT HMAC algorithm | `HS256` |
@@ -427,13 +429,14 @@ Asset handling in `backend/app/services/storage_service.py` enforces strict comp
 
 ---
 
-## Deployment Guide (Render + PostgreSQL + Vercel)
+## Deployment Guide (Render + Neon PostgreSQL + Vercel)
 
-> Note: Repository root does not bundle `render.yaml` or `vercel.json` manifests; configure these settings directly in your Render and Vercel dashboards.
+> Note: Frontend SPA routing is pre-configured in [frontend/vercel.json](frontend/vercel.json). Backend configuration is entered directly in Render's Web Service dashboard.
 
-### 1. Hosted PostgreSQL
-1. Provision a managed PostgreSQL database (Render PostgreSQL, Neon, RDS, etc.) and obtain its connection string.
-2. Ensure the SQLAlchemy URL uses the `postgresql+psycopg://` scheme for `psycopg3`.
+### 1. Neon PostgreSQL
+1. Provision a Neon PostgreSQL database and copy the connection string (including `?sslmode=require`).
+2. SunTrack accepts `postgres://...`, `postgresql://...`, and `postgresql+psycopg://...` URLs and automatically normalizes them to SQLAlchemy's `postgresql+psycopg://` (`psycopg3`) dialect while preserving URL-encoded credentials and query parameters.
+3. For Alembic schema migrations, run `alembic upgrade head` against Neon's direct (unpooled) connection string when using PgBouncer poolers for runtime queries.
 
 ### 2. Backend on Render (Web Service)
 - **Root Directory**: `backend`
@@ -447,18 +450,20 @@ Asset handling in `backend/app/services/storage_service.py` enforces strict comp
   ```
 - **Start Command**:
   ```bash
-  uvicorn app.main:app --host 0.0.0.0 --port $PORT
+  uvicorn app.main:app --host 0.0.0.0 --port $PORT --workers 1
   ```
 - **Health Check Path**: `/api/ready`
-- **Required Environment Variables**:
+- **Required Environment Variables** (validated strictly on boot when `ENVIRONMENT=production`):
   - `ENVIRONMENT=production`
-  - `DATABASE_URL` (`postgresql+psycopg://...`)
-  - `JWT_SECRET_KEY`
-  - `RAZORPAY_ENCRYPTION_KEY` (keep permanently once company credentials are saved)
+  - `DEBUG=false`
+  - `DATABASE_URL` (Neon connection string with `?sslmode=require`)
+  - `DB_POOL_RECYCLE=300`
+  - `JWT_SECRET_KEY` (strong random secret, minimum 32 characters)
+  - `RAZORPAY_ENCRYPTION_KEY` (permanent Fernet key; required on startup even if companies only use manual payments)
   - `CLOUDINARY_CLOUD_NAME`, `CLOUDINARY_API_KEY`, `CLOUDINARY_API_SECRET`
-  - `CORS_ORIGINS` (your deployed Vercel domain, e.g. `https://your-app.vercel.app`)
+  - `CORS_ORIGINS` (your deployed Vercel URL, e.g. `https://your-app.vercel.app`)
   - `TRUST_PROXY_HEADERS=true`
-- *Scaling Note*: The built-in rate limiter in `app/core/rate_limit.py` is in-memory per worker process; for multi-worker or multi-instance production deployments, add gateway-level or Redis-backed rate limiting.
+- *Scaling Note*: Keep `--workers 1` while using the built-in in-memory rate limiter in `app/core/rate_limit.py`; multi-worker/multi-instance scaling requires shared Redis or reverse-proxy rate limits.
 
 ### 3. Frontend on Vercel
 - **Root Directory**: `frontend`
@@ -467,7 +472,7 @@ Asset handling in `backend/app/services/storage_service.py` enforces strict comp
 - **Output Directory**: `dist`
 - **Environment Variable**:
   - `VITE_API_BASE_URL=https://<your-render-backend-domain>`
-- *(SPA Routing Note)*: Because SunTrack uses React Router browser paths (`/companies`, `/portal/*`, `/customer/*`, `/customer-access/:accessToken`), configure a Vercel rewrite from `/(.*)` to `/index.html` in Project Settings or a `vercel.json` file if deep-linking directly to non-root paths.
+- **SPA Routing & Cold Starts**: [frontend/vercel.json](frontend/vercel.json) rewrites all non-asset routes (`/`, `/login`, `/customer-access/:accessToken`, `/portal/*`, etc.) to `/index.html` while keeping `/assets/*`, `/favicon.svg`, and `/icons.svg` intact. [apiClient.js](frontend/src/utils/apiClient.js) uses a 45-second default timeout (60 seconds for file uploads) to tolerate sleeping Render instance wakeups.
 
 ---
 
@@ -484,7 +489,7 @@ cd backend
 .\venv\Scripts\python.exe -m pytest -q
 ```
 
-Test coverage across `backend/tests/` spans 19 test files (`56 passed` in full run), including auth, customer auth, security hardening, public/enquiries, customers, employees, site visits, quotations, projects, project updates, payments, notifications, settings, customer portal, Razorpay signature/webhook verification, and Cloudinary storage tests (external Cloudinary/Razorpay HTTP calls mocked in unit/integration tests unless explicitly testing credentials).
+Test coverage across `backend/tests/` spans 20 test files (`61 passed` in full run), including auth, customer auth, security hardening, production readiness (Neon URL normalization, startup validation, proxy rate limits), public/enquiries, customers, employees, site visits, quotations, projects, project updates, payments, notifications, settings, customer portal, Razorpay signature/webhook verification, and Cloudinary storage tests (external Cloudinary/Razorpay HTTP calls mocked in unit/integration tests unless explicitly testing credentials).
 
 ### Frontend Verification
 

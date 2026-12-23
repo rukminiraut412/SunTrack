@@ -6,7 +6,10 @@ from sqlalchemy.engine import Engine
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
 
-from app.core.config import get_settings
+from app.core.config import get_settings, normalize_database_url
+from app.core.logging_config import get_logger
+
+logger = get_logger("database")
 
 _engine: Optional[Engine] = None
 _SessionLocal: Optional[sessionmaker[Session]] = None
@@ -14,7 +17,8 @@ _SessionLocal: Optional[sessionmaker[Session]] = None
 
 def _build_connect_args(database_url: str, connect_timeout: int) -> Dict[str, Any]:
     """Return driver-appropriate connection timeout arguments."""
-    if database_url.startswith("postgresql"):
+    normalized = normalize_database_url(database_url)
+    if normalized.startswith("postgresql"):
         return {"connect_timeout": connect_timeout}
     return {}
 
@@ -28,15 +32,16 @@ def get_engine() -> Optional[Engine]:
         return None
 
     if _engine is None:
+        normalized_url = settings.normalized_database_url
         _engine = create_engine(
-            settings.database_url,
+            normalized_url,
             pool_pre_ping=True,
             pool_size=settings.db_pool_size,
             max_overflow=settings.db_max_overflow,
             pool_timeout=settings.db_pool_timeout,
             pool_recycle=settings.db_pool_recycle,
             connect_args=_build_connect_args(
-                settings.database_url, settings.db_connect_timeout
+                normalized_url, settings.db_connect_timeout
             ),
         )
         _SessionLocal = sessionmaker(
@@ -54,6 +59,7 @@ def dispose_engine() -> None:
         _engine.dispose()
         _engine = None
         _SessionLocal = None
+        logger.info("database_engine_disposed")
 
 
 def get_db() -> Generator[Session, None, None]:
@@ -74,7 +80,12 @@ def get_db() -> Generator[Session, None, None]:
 
 def check_database_health() -> str:
     """Check PostgreSQL connectivity without exposing connection credentials."""
-    engine = get_engine()
+    try:
+        engine = get_engine()
+    except Exception as exc:
+        logger.error("database_engine_init_failed error_type=%s", type(exc).__name__)
+        return "unreachable"
+
     if engine is None:
         return "not_configured"
 
@@ -82,5 +93,6 @@ def check_database_health() -> str:
         with engine.connect() as conn:
             conn.execute(text("SELECT 1"))
         return "connected"
-    except SQLAlchemyError:
+    except SQLAlchemyError as exc:
+        logger.warning("database_connectivity_check_failed error_type=%s", type(exc).__name__)
         return "unreachable"
