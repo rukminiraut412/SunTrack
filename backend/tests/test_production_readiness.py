@@ -188,6 +188,117 @@ def test_production_accepts_valid_fernet_key_and_preserves_local_dev(monkeypatch
     assert decrypt_secret(dev_encrypted) == "local_secret"
 
 
+def test_migration_database_url_preference_normalization_and_fallback(monkeypatch):
+    pooled_runtime = "postgres://neon_app:p%40ss@ep-cool-pooler.us-east-2.aws.neon.tech:5432/neondb?sslmode=require"
+    direct_migration = "postgresql://neon_mig:d%23rect@ep-cool.us-east-2.aws.neon.tech:5432/neondb?sslmode=require"
+
+    # 1. MIGRATION_DATABASE_URL takes precedence for Alembic while FastAPI stays on DATABASE_URL
+    monkeypatch.setenv("DATABASE_URL", pooled_runtime)
+    monkeypatch.setenv("MIGRATION_DATABASE_URL", direct_migration)
+    get_settings.cache_clear()
+    cfg = get_settings()
+    assert (
+        cfg.normalized_database_url
+        == "postgresql+psycopg://neon_app:p%40ss@ep-cool-pooler.us-east-2.aws.neon.tech:5432/neondb?sslmode=require"
+    )
+    assert (
+        cfg.normalized_migration_database_url
+        == "postgresql+psycopg://neon_mig:d%23rect@ep-cool.us-east-2.aws.neon.tech:5432/neondb?sslmode=require"
+    )
+    assert cfg.resolve_migration_database_url(offline=False) == cfg.normalized_migration_database_url
+
+    # 2. Empty/placeholder MIGRATION_DATABASE_URL falls back cleanly to normalized DATABASE_URL
+    for blank_or_placeholder in ("", "   ", "postgresql+psycopg://postgres:CHANGE_ME@localhost:5432/suntrack_db"):
+        monkeypatch.setenv("MIGRATION_DATABASE_URL", blank_or_placeholder)
+        get_settings.cache_clear()
+        cfg = get_settings()
+        assert cfg.resolve_migration_database_url(offline=False) == cfg.normalized_database_url
+
+    # 3. Neither URL configured -> offline returns dialect placeholder, online raises RuntimeError
+    monkeypatch.setenv("DATABASE_URL", "")
+    monkeypatch.setenv("MIGRATION_DATABASE_URL", "")
+    get_settings.cache_clear()
+    cfg = get_settings()
+    assert cfg.is_migration_database_configured is False
+    assert cfg.resolve_migration_database_url(offline=True) == "postgresql+psycopg://"
+    with pytest.raises(RuntimeError) as exc_info:
+        cfg.resolve_migration_database_url(offline=False)
+    assert "MIGRATION_DATABASE_URL" in str(exc_info.value)
+
+
+def test_alembic_env_offline_mode_uses_migration_database_url(monkeypatch, capsys):
+    from pathlib import Path
+    from alembic import command
+    from alembic.config import Config
+
+    monkeypatch.setenv("DATABASE_URL", "postgres://app:pass@runtime-pooler.neon.tech/db?sslmode=require")
+    monkeypatch.setenv("MIGRATION_DATABASE_URL", "postgresql://mig:pass@direct-host.neon.tech/db?sslmode=require")
+    get_settings.cache_clear()
+
+    backend_dir = Path(__file__).resolve().parents[1]
+    alembic_cfg = Config(str(backend_dir / "alembic.ini"))
+    alembic_cfg.set_main_option("script_location", str(backend_dir / "alembic"))
+
+    # Running sql=True emits DDL in memory without opening any DB connection
+    command.upgrade(alembic_cfg, "0001_initial_schema", sql=True)
+    ddl_output = capsys.readouterr().out
+    assert "CREATE TABLE companies" in ddl_output
+    assert "runtime-pooler.neon.tech" not in ddl_output
+
+
+def test_alembic_env_online_prefers_migration_database_url_and_falls_back(monkeypatch):
+    from pathlib import Path
+    import sqlalchemy as sa
+    from alembic import command
+    from alembic.config import Config
+
+    captured_urls: list[str] = []
+
+    class _DummyConn:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def execute(self, *args, **kwargs):
+            return None
+
+        def run_callable(self, *args, **kwargs):
+            return None
+
+    class _DummyEngine:
+        dialect = sa.dialects.postgresql.dialect()
+
+        def connect(self):
+            return _DummyConn()
+
+    def _fake_engine_from_config(section, prefix="sqlalchemy.", poolclass=None):
+        captured_urls.append(section[f"{prefix}url"])
+        raise RuntimeError("stop-before-running-migrations")
+
+    monkeypatch.setattr(sa, "engine_from_config", _fake_engine_from_config)
+
+    backend_dir = Path(__file__).resolve().parents[1]
+    alembic_cfg = Config(str(backend_dir / "alembic.ini"))
+    alembic_cfg.set_main_option("script_location", str(backend_dir / "alembic"))
+
+    # 1. With MIGRATION_DATABASE_URL set -> Alembic receives normalized MIGRATION_DATABASE_URL
+    monkeypatch.setenv("DATABASE_URL", "postgres://app:pass@runtime-pooler.neon.tech/db?sslmode=require")
+    monkeypatch.setenv("MIGRATION_DATABASE_URL", "postgresql://mig:p%40ss@direct-host.neon.tech/db?sslmode=require")
+    get_settings.cache_clear()
+    with pytest.raises(RuntimeError, match="stop-before-running-migrations"):
+        command.current(alembic_cfg)
+    assert captured_urls[-1] == "postgresql+psycopg://mig:p%40ss@direct-host.neon.tech/db?sslmode=require"
+
+    # 2. Without MIGRATION_DATABASE_URL -> Alembic falls back to normalized DATABASE_URL
+    monkeypatch.setenv("MIGRATION_DATABASE_URL", "")
+    get_settings.cache_clear()
+    with pytest.raises(RuntimeError, match="stop-before-running-migrations"):
+        command.current(alembic_cfg)
+    assert captured_urls[-1] == "postgresql+psycopg://app:pass@runtime-pooler.neon.tech/db?sslmode=require"
+
+
 def test_production_startup_succeeds_with_valid_config_and_warns_localhost_cors(monkeypatch):
     monkeypatch.setenv("ENVIRONMENT", "production")
     monkeypatch.setenv(
@@ -209,57 +320,73 @@ def test_production_startup_succeeds_with_valid_config_and_warns_localhost_cors(
 
 
 def test_trust_proxy_headers_rate_limiting_behavior(monkeypatch):
+    from fastapi import HTTPException
+    from app.database.connection import get_db
+    import app.routes.auth as auth_routes
+
     monkeypatch.setenv("RATE_LIMIT_ENABLED", "true")
     monkeypatch.setenv("RATE_LIMIT_COMPANY_LOGIN_MAX", "2")
     monkeypatch.setenv("RATE_LIMIT_WINDOW_SECONDS", "60")
     monkeypatch.setenv("TRUST_PROXY_HEADERS", "true")
     get_settings.cache_clear()
 
-    with TestClient(app) as client:
-        # Spoofed/different X-Forwarded-For IPs receive independent buckets when TRUST_PROXY_HEADERS=true
-        for _ in range(2):
-            r = client.post(
+    def _fake_db():
+        yield object()
+
+    def _fake_login(_db, _payload):
+        raise HTTPException(status_code=401, detail="Invalid email or password.")
+
+    monkeypatch.setattr(auth_routes, "login_company_admin", _fake_login)
+    app.dependency_overrides[get_db] = _fake_db
+
+    try:
+        with TestClient(app) as client:
+            # Spoofed/different X-Forwarded-For IPs receive independent buckets when TRUST_PROXY_HEADERS=true
+            for _ in range(2):
+                r = client.post(
+                    "/api/auth/company/login",
+                    json={"email": "nobody1@suntrack-test.in", "password": "wrongpassword"},
+                    headers={"X-Forwarded-For": "198.51.100.10, 10.0.0.1"},
+                )
+                assert r.status_code == 401
+
+            r_limited = client.post(
                 "/api/auth/company/login",
                 json={"email": "nobody1@suntrack-test.in", "password": "wrongpassword"},
                 headers={"X-Forwarded-For": "198.51.100.10, 10.0.0.1"},
             )
-            assert r.status_code == 401
+            assert r_limited.status_code == 429
 
-        r_limited = client.post(
-            "/api/auth/company/login",
-            json={"email": "nobody1@suntrack-test.in", "password": "wrongpassword"},
-            headers={"X-Forwarded-For": "198.51.100.10, 10.0.0.1"},
-        )
-        assert r_limited.status_code == 429
+            # Different client IP behind Render proxy is not blocked
+            r_other = client.post(
+                "/api/auth/company/login",
+                json={"email": "nobody1@suntrack-test.in", "password": "wrongpassword"},
+                headers={"X-Forwarded-For": "198.51.100.20, 10.0.0.1"},
+            )
+            assert r_other.status_code == 401
 
-        # Different client IP behind Render proxy is not blocked
-        r_other = client.post(
-            "/api/auth/company/login",
-            json={"email": "nobody1@suntrack-test.in", "password": "wrongpassword"},
-            headers={"X-Forwarded-For": "198.51.100.20, 10.0.0.1"},
-        )
-        assert r_other.status_code == 401
-
-        # Disable TRUST_PROXY_HEADERS -> spoofed header cannot bypass shared client IP bucket
-        monkeypatch.setenv("TRUST_PROXY_HEADERS", "false")
-        get_settings.cache_clear()
-        for ip in ("203.0.113.1", "203.0.113.2"):
+            # Disable TRUST_PROXY_HEADERS -> spoofed header cannot bypass shared client IP bucket
+            monkeypatch.setenv("TRUST_PROXY_HEADERS", "false")
+            get_settings.cache_clear()
+            for ip in ("203.0.113.1", "203.0.113.2"):
+                assert (
+                    client.post(
+                        "/api/auth/company/login",
+                        json={"email": "nobody2@suntrack-test.in", "password": "wrongpassword"},
+                        headers={"X-Forwarded-For": ip},
+                    ).status_code
+                    == 401
+                )
             assert (
                 client.post(
                     "/api/auth/company/login",
                     json={"email": "nobody2@suntrack-test.in", "password": "wrongpassword"},
-                    headers={"X-Forwarded-For": ip},
+                    headers={"X-Forwarded-For": "203.0.113.99"},
                 ).status_code
-                == 401
+                == 429
             )
-        assert (
-            client.post(
-                "/api/auth/company/login",
-                json={"email": "nobody2@suntrack-test.in", "password": "wrongpassword"},
-                headers={"X-Forwarded-For": "203.0.113.99"},
-            ).status_code
-            == 429
-        )
+    finally:
+        app.dependency_overrides.pop(get_db, None)
 
 
 def test_structured_logger_formatter():

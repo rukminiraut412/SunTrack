@@ -44,6 +44,14 @@ def normalize_database_url(raw_url: str) -> str:
     return cleaned
 
 
+def _is_usable_database_url(normalized_url: str) -> bool:
+    return (
+        bool(normalized_url)
+        and "CHANGE_ME" not in normalized_url
+        and "placeholder" not in normalized_url.lower()
+    )
+
+
 def is_valid_encryption_key(raw_key: str) -> bool:
     """Validate RAZORPAY_ENCRYPTION_KEY against actual Fernet key requirements."""
     cleaned = (raw_key or "").strip()
@@ -74,6 +82,8 @@ class Settings(BaseSettings):
 
     # Database (configured via .env; empty/unset disables live DB connection until provided)
     database_url: str = Field(default="")
+    migration_database_url: str = Field(default="")
+    test_database_url: str = Field(default="")
     db_pool_size: int = Field(default=5, ge=1, le=50)
     db_max_overflow: int = Field(default=10, ge=0, le=100)
     db_pool_timeout: int = Field(default=10, ge=1, le=120)
@@ -157,12 +167,39 @@ class Settings(BaseSettings):
         return normalize_database_url(self.database_url)
 
     @property
+    def normalized_migration_database_url(self) -> str:
+        """Prefer MIGRATION_DATABASE_URL for Alembic; fall back to DATABASE_URL when unset/placeholder."""
+        migration_url = normalize_database_url(self.migration_database_url)
+        if _is_usable_database_url(migration_url):
+            return migration_url
+        runtime_url = self.normalized_database_url
+        if _is_usable_database_url(runtime_url):
+            return runtime_url
+        return ""
+
+    @property
     def is_database_configured(self) -> bool:
-        url = self.normalized_database_url
-        return (
-            bool(url)
-            and "CHANGE_ME" not in url
-            and "placeholder" not in url.lower()
+        return _is_usable_database_url(self.normalized_database_url)
+
+    @property
+    def is_migration_database_configured(self) -> bool:
+        return bool(self.normalized_migration_database_url)
+
+    @property
+    def normalized_test_database_url(self) -> str:
+        cleaned = normalize_database_url(self.test_database_url)
+        return cleaned if _is_usable_database_url(cleaned) else ""
+
+    def resolve_migration_database_url(self, *, offline: bool = False) -> str:
+        """Resolve the database URL used by Alembic migrations without exposing credentials."""
+        target = self.normalized_migration_database_url
+        if target:
+            return target
+        if offline:
+            return "postgresql+psycopg://"
+        raise RuntimeError(
+            "Neither MIGRATION_DATABASE_URL nor DATABASE_URL is configured. "
+            "Set MIGRATION_DATABASE_URL (optional) or DATABASE_URL in backend/.env before running online migrations."
         )
 
     @property

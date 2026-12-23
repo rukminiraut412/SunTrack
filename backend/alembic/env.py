@@ -3,7 +3,7 @@ from logging.config import fileConfig
 from alembic import context
 from sqlalchemy import engine_from_config, pool
 
-from app.core.config import get_settings, normalize_database_url
+from app.core.config import get_settings
 from app.models import Base
 
 config = context.config
@@ -15,15 +15,7 @@ target_metadata = Base.metadata
 
 
 def _get_database_url(*, offline: bool) -> str:
-    settings = get_settings()
-    if settings.is_database_configured:
-        return normalize_database_url(settings.database_url)
-    if offline:
-        # Dialect-only URL for offline SQL generation when .env is not configured yet
-        return "postgresql+psycopg://"
-    raise RuntimeError(
-        "DATABASE_URL is not configured. Set DATABASE_URL in backend/.env before running online migrations."
-    )
+    return get_settings().resolve_migration_database_url(offline=offline)
 
 
 def run_migrations_offline() -> None:

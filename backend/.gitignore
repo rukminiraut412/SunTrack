@@ -6,6 +6,7 @@ ENV/
 
 # Environment variables and secrets
 .env
+.env.test
 .env.local
 .env.*.local
 *.pem
